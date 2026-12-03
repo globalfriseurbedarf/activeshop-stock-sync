@@ -9,6 +9,15 @@ on:
     - cron: "*/15 * * * *"
     - cron: "17 6,18 * * *"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Deneme modu (stok yazmaz)"
+        type: boolean
+        default: true
+      sku:
+        description: "Tek SKU denemesi (bos = tum urunler)"
+        type: string
+        default: ""
 
 # GitHub'in kendi GITHUB_TOKEN'i ile yalnizca CSV'yi commit edebilmek icin.
 permissions:
@@ -34,13 +43,14 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Stok CSV testleri
+        id: csv_tests
         run: python -m unittest discover -s tests -v
 
       # Bu adim yalnizca gunde 2 defa ve manuel Run workflow'da calisir.
       # Indirme basarisizsa eski CSV korunur; Shopify stok isi devam eder.
       - name: ActiveShop CSV indir, dogrula ve yedek dosyayi yenile
         id: refresh_csv
-        if: ${{ vars.AUTO_REFRESH_CSV == 'true' && (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 6,18 * * *') }}
+        if: ${{ vars.AUTO_REFRESH_CSV == 'true' && ((github.event_name == 'workflow_dispatch' && !inputs.dry_run && inputs.sku == '') || github.event.schedule == '17 6,18 * * *') }}
         continue-on-error: true
         env:
           FEED_URL: "https://b2b.activeshop.com.pl/media/productsfeed/b2b-de.csv"
@@ -54,6 +64,7 @@ jobs:
           import time
           from pathlib import Path
           import requests
+          from stock_sync import _parse_feed_bytes, build_feed_stock_map
 
           url = os.environ["FEED_URL"]
           target = Path(os.environ.get("CSV_PATH", "b2b-de.csv"))
@@ -67,35 +78,10 @@ jobs:
               raise RuntimeError("CSV metni cozumlenemedi")
 
           def validate_csv(content, label):
-              if len(content) < 1024:
-                  raise RuntimeError(f"{label}: dosya cok kucuk veya bos")
-              head = content[:2048].lstrip().lower()
-              if head.startswith((b"<!doctype", b"<html")) or b"just a moment" in head:
-                  raise RuntimeError(f"{label}: CSV yerine HTML/Cloudflare sayfasi geldi")
-              data = decode_bytes(content)
-              for sep in (";", ",", "\t", "|"):
-                  reader = csv.reader(io.StringIO(data, newline=""), delimiter=sep)
-                  header = next(reader, [])
-                  cols = {str(col).strip().lower().lstrip("\ufeff") for col in header}
-                  if {"sku", "qty"}.issubset(cols):
-                      sku_index = [str(v).strip().lower().lstrip("\ufeff") for v in header].index("sku")
-                      count = 0
-                      bad_rows = 0
-                      for row in reader:
-                          if not row or not any(value.strip() for value in row):
-                              continue
-                          if len(row) != len(header):
-                              bad_rows += 1
-                              continue
-                          if row[sku_index].strip():
-                              count += 1
-                      if count < 100:
-                          raise RuntimeError(f"{label}: yalnizca {count} SKU satiri var")
-                      if bad_rows:
-                          raise RuntimeError(f"{label}: {bad_rows} bozuk CSV satiri var")
-                      print(f"{label}: {count} SKU satiri, {len(content):,} bayt, ayirici={sep!r}", flush=True)
-                      return count
-              raise RuntimeError(f"{label}: gerekli sku ve qty kolonlari bulunamadi")
+              stock_map = build_feed_stock_map(_parse_feed_bytes(content, label))
+              if len(stock_map) < 100:
+                  raise RuntimeError(f"{label}: yalnizca {len(stock_map)} SKU satiri var")
+              return len(stock_map)
 
           last_error = None
           content = None
@@ -187,12 +173,31 @@ jobs:
           echo "::warning::CSV indirildi ama GitHub'a commit edilemedi. Actions > General > Workflow permissions bolumunde Read and write permissions kontrol edin."
           echo "**CSV commit hatasi:** Bu calismada yeni CSV kullanilabilir, ancak GitHub'daki yedek yenilenemedi." >> "$GITHUB_STEP_SUMMARY"
 
-      # Girilen dosya esastir; online indirme sadece yerel dosya yoksa denenir.
+      # Once ERP'yi duzelt, sonra Shopify'a ayni dosyanin miktarini gonder.
+      # Yeni PlentyONE hedefi acikca etkinlestirilir; mevcut Shopify akisi korunur.
+      - name: ActiveShop stoklarini PlentyONE ile senkronize et
+        id: plenty_sync
+        if: ${{ vars.PLENTY_SYNC_ENABLED == 'true' }}
+        env:
+          FALLBACK_FEED_PATH: "b2b-de.csv"
+          FEED_SOURCE_MODE: "local_only"
+          PLENTY_BASE_URL: ${{ vars.PLENTY_BASE_URL }}
+          PLENTY_USERNAME: ${{ secrets.PLENTY_USERNAME }}
+          PLENTY_PASSWORD: ${{ secrets.PLENTY_PASSWORD }}
+          PLENTY_WAREHOUSE_ID: "2" # Active Shop; baska depoya yazilmaz
+          PLENTY_STORAGE_LOCATION_ID: ${{ vars.PLENTY_STORAGE_LOCATION_ID }}
+          PLENTY_BATCH_SIZE: ${{ vars.PLENTY_BATCH_SIZE || '50' }}
+          DRY_RUN: ${{ (vars.PLENTY_DRY_RUN == 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)) && 'true' || 'false' }}
+          SYNC_ONLY_SKU: ${{ github.event_name == 'workflow_dispatch' && inputs.sku || '' }}
+        run: python plenty_sync.py
+
+      # Girilen b2b-de.csv dosyasi tek stok kaynagidir.
       - name: ActiveShop stoklarini Shopify ile senkronize et
+        if: ${{ !cancelled() && steps.csv_tests.outcome == 'success' && vars.SHOPIFY_SYNC_ENABLED != 'false' }}
         env:
           FEED_URL: "https://b2b.activeshop.com.pl/media/productsfeed/b2b-de.csv"
           FALLBACK_FEED_PATH: "b2b-de.csv"
-          FEED_SOURCE_MODE: "local_first"
+          FEED_SOURCE_MODE: "local_only"
           SHOPIFY_SHOP: "bzjwyw-jv.myshopify.com"
           SHOPIFY_ACCESS_TOKEN: ${{ secrets.SHOPIFY_ACCESS_TOKEN }}
           SHOPIFY_API_VERSION: "2026-04"
@@ -200,14 +205,21 @@ jobs:
           FEED_STOCK_COLUMN: "qty"
           SHOPIFY_LOCATION_ID: "119279812950"
           ZERO_OTHER_LOCATIONS: "true"
-          DRY_RUN: "false"
+          DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'true' || 'false' }}
+          SYNC_ONLY_SKU: ${{ github.event_name == 'workflow_dispatch' && inputs.sku || '' }}
           SET_MISSING_SKU_TO_ZERO: "false"
         run: python stock_sync.py
+
+      - name: PlentyONE stok senkronu kapaliysa bilgi ver
+        if: ${{ always() && vars.PLENTY_SYNC_ENABLED != 'true' }}
+        run: echo "::notice::PlentyONE senkronu kapali. README ayarlarindan PLENTY_SYNC_ENABLED=true yapin."
 
       - name: Stok raporunu yukle
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: stock-sync-report
-          path: stock_sync_report.csv
+          path: |
+            stock_sync_report.csv
+            plenty_stock_sync_report.csv
           if-no-files-found: warn
