@@ -4,7 +4,6 @@ import time
 import csv
 import io
 import sys
-import math
 import requests
 import pandas as pd
 from datetime import datetime
@@ -22,9 +21,10 @@ FEED_URL = os.getenv(
 )
 
 # Aktif kaynak: GitHub'a yuklenen yerel CSV, internetten once gelir.
+# local_only = yalnizca yerel dosya; yoksa dur.
 # local_first = yerel varsa onu kullan; yoksa online dene.
 # online_first = once online dene, basarisizsa yerel CSV (eski davranis).
-FEED_SOURCE_MODE = os.getenv("FEED_SOURCE_MODE", "local_first").strip().lower()
+FEED_SOURCE_MODE = os.getenv("FEED_SOURCE_MODE", "local_only").strip().lower()
 
 # ActiveShop internetten indirilemezse veya yerel tercih edilirse bu dosya kullanilir.
 # Relative path stock_sync.py dosyasinin bulundugu klasore gore cozulur.
@@ -93,52 +93,13 @@ def clean_sku(value: Any) -> str:
 
 
 def parse_stock(value: Any) -> Optional[int]:
+    """G sutunu gercek adet: 0 dahil, tahmin veya yuvarlama yok."""
     if pd.isna(value):
         return None
-
-    raw = str(value).strip().lower()
-
-    if raw == "":
+    raw = str(value).strip()
+    if not re.fullmatch(r"[0-9]+(?:[.,]0+)?", raw):
         return None
-
-    positive_words = [
-        "in stock", "available", "auf lager", "lagernd",
-        "verfügbar", "verfugbar", "yes", "ja", "true"
-    ]
-
-    negative_words = [
-        "out of stock", "not available", "nicht verfügbar",
-        "nicht verfugbar", "no", "nein", "false"
-    ]
-
-    if raw in positive_words:
-        return 999
-
-    if raw in negative_words:
-        return 0
-
-    cleaned = raw.replace(" ", "")
-
-    # 1.234,00 veya 1,234.00 formatlarini temizle
-    if "," in cleaned and "." in cleaned:
-        if cleaned.rfind(",") > cleaned.rfind("."):
-            cleaned = cleaned.replace(".", "").replace(",", ".")
-        else:
-            cleaned = cleaned.replace(",", "")
-    elif "," in cleaned:
-        cleaned = cleaned.replace(",", ".")
-
-    match = re.search(r"-?\d+(\.\d+)?", cleaned)
-
-    if not match:
-        return None
-
-    qty = float(match.group(0))
-
-    if qty < 0:
-        qty = 0
-
-    return int(math.floor(qty))
+    return int(re.split(r"[.,]", raw)[0])
 
 
 def find_column(df: pd.DataFrame, wanted_col: str, label: str) -> str:
@@ -191,32 +152,39 @@ def _decode_feed_content(content: bytes) -> str:
     raise RuntimeError("CSV kodlamasi okunamadi.")
 
 
+def validate_feed_columns(columns):
+    names = [normalize_col_name(col) for col in columns]
+    if len(names) < 7 or names[0] != "sku" or names[6] != "qty":
+        raise RuntimeError(f"ActiveShop CSV semasi hatali: A=sku ve G=qty olmali. Kolonlar: {list(columns)}")
+    if names.count("sku") != 1 or names.count("qty") != 1:
+        raise RuntimeError("CSV'de yinelenen sku veya qty basligi var.")
+    if normalize_col_name(FEED_SKU_COLUMN) != "sku" or normalize_col_name(FEED_STOCK_COLUMN) != "qty":
+        raise RuntimeError("Stok kaynagi sabittir: A=sku, G=qty.")
+
+
 def _parse_feed_bytes(content: bytes, source_label: str) -> pd.DataFrame:
     text = _decode_feed_content(content)
-    sample = text[:5000]
-
+    # Baslik satirindan ayraci sec; HTML aciklamalar ayrac tespitini bozmasin.
+    header_line = text.splitlines()[0]
     try:
-        dialect = csv.Sniffer().sniff(sample, delimiters=";,|\t,")
-        separator = dialect.delimiter
-    except Exception:
-        separator = ";"
+        separator = csv.Sniffer().sniff(header_line, delimiters=";|\t,").delimiter
+    except csv.Error as exc:
+        raise RuntimeError("CSV ayirici belirlenemedi.") from exc
 
     log(f"CSV kaynagi: {source_label}")
     log(f"CSV ayirici: {repr(separator)}")
 
-    df = pd.read_csv(
-        io.StringIO(text),
-        sep=separator,
-        dtype=str,
-        engine="python",
-        keep_default_na=False
-    )
-
-    df.columns = [str(col).strip() for col in df.columns]
-
-    # Minimum yapisal dogrulama: fallback olarak HTML veya yanlis dosya kullanilmasin.
-    find_column(df, FEED_SKU_COLUMN, "SKU")
-    find_column(df, FEED_STOCK_COLUMN, "STOCK")
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=separator, strict=True)
+    header = [str(col).strip() for col in next(reader, [])]
+    validate_feed_columns(header)
+    rows = []
+    for row in reader:
+        if not row or not any(str(value).strip() for value in row):
+            continue
+        if len(row) != len(header):
+            raise RuntimeError(f"CSV satir {reader.line_num}: kolon sayisi hatali.")
+        rows.append(row)
+    df = pd.DataFrame(rows, columns=header)
 
     log(f"CSV satir sayisi: {len(df)}")
     log(f"CSV kolonlari: {list(df.columns)}")
@@ -232,8 +200,8 @@ def _fallback_feed_file() -> Path:
 
 def download_feed() -> pd.DataFrame:
     """Tercih edilen kaynak LOCAL: GitHub'a yuklenen CSV gercekten kullanilir."""
-    if FEED_SOURCE_MODE not in {"local_first", "online_first"}:
-        raise RuntimeError("FEED_SOURCE_MODE yalnizca local_first veya online_first olabilir.")
+    if FEED_SOURCE_MODE not in {"local_only", "local_first", "online_first"}:
+        raise RuntimeError("FEED_SOURCE_MODE local_only, local_first veya online_first olabilir.")
 
     def read_local() -> pd.DataFrame:
         fallback_path = _fallback_feed_file()
@@ -249,6 +217,9 @@ def download_feed() -> pd.DataFrame:
         response = requests.get(FEED_URL, timeout=120)
         response.raise_for_status()
         return _parse_feed_bytes(response.content, f"ONLINE: {FEED_URL}")
+
+    if FEED_SOURCE_MODE == "local_only":
+        return read_local()
 
     if FEED_SOURCE_MODE == "local_first":
         # Dosya mevcut ama bozuksa farkli CSV'den sessizce stok yazmayalim.
@@ -266,31 +237,25 @@ def download_feed() -> pd.DataFrame:
 
 
 def build_feed_stock_map(df: pd.DataFrame) -> Dict[str, int]:
-    sku_col = find_column(df, FEED_SKU_COLUMN, "SKU")
-    stock_col = find_column(df, FEED_STOCK_COLUMN, "STOCK")
-
-    log(f"Kullanilan ActiveShop SKU kolonu: {sku_col}")
-    log(f"Kullanilan ActiveShop stok kolonu: {stock_col}")
-
+    validate_feed_columns(df.columns)
+    sku_col = df.columns[0]
+    stock_col = df.columns[6]
+    log(f"Kullanilan ActiveShop SKU kolonu: A ({sku_col})")
+    log(f"Kullanilan ActiveShop stok kolonu: G ({stock_col})")
     stock_map: Dict[str, int] = {}
-
-    for _, row in df.iterrows():
-        sku = clean_sku(row.get(sku_col))
+    for sku_value, stock_value in zip(df[sku_col], df[stock_col]):
+        sku = clean_sku(sku_value)
         if not sku:
-            continue
-
-        qty = parse_stock(row.get(stock_col))
+            raise RuntimeError("CSV'de SKU bos; stok yazimi iptal edildi.")
+        qty = parse_stock(stock_value)
         if qty is None:
-            continue
-
-        # Ayni SKU feed icinde birden fazla varsa en yuksek stok alinir.
-        if sku in stock_map:
-            stock_map[sku] = max(stock_map[sku], qty)
-        else:
-            stock_map[sku] = qty
-
-    log(f"Feed icinden okunan benzersiz SKU sayisi: {len(stock_map)}")
-
+            raise RuntimeError(f"CSV G sutunu gecersiz | SKU: {sku} | deger: {stock_value!r}")
+        if sku in stock_map and stock_map[sku] != qty:
+            raise RuntimeError(f"CSV'de ayni SKU icin farkli stoklar var: {sku}. Stok yazimi iptal edildi.")
+        stock_map[sku] = qty
+    if not stock_map:
+        raise RuntimeError("CSV'de hic SKU yok; stok yazimi iptal edildi.")
+    log(f"Feed SKU sayisi: {len(stock_map)} | sifir stok: {sum(qty == 0 for qty in stock_map.values())}")
     return stock_map
 
 
@@ -519,13 +484,17 @@ def fetch_inventory_levels(
         }
 
         response = shopify_get("/inventory_levels.json", params=params)
-        inventory_levels = response.json().get("inventory_levels", [])
-
-        for level in inventory_levels:
-            inventory_item_id = int(level["inventory_item_id"])
-            location_id = int(level["location_id"])
-            available = level.get("available")
-            levels[(inventory_item_id, location_id)] = available
+        while True:
+            inventory_levels = response.json().get("inventory_levels", [])
+            for level in inventory_levels:
+                inventory_item_id = int(level["inventory_item_id"])
+                location_id = int(level["location_id"])
+                available = level.get("available")
+                levels[(inventory_item_id, location_id)] = available
+            next_url = get_next_link(response)
+            if not next_url:
+                break
+            response = shopify_get_url(next_url)
 
         if index % 10 == 0 or index == len(batches):
             log(f"Inventory level paketi: {index}/{len(batches)}")
@@ -565,6 +534,13 @@ def main():
 
     df = download_feed()
     feed_stock_map = build_feed_stock_map(df)
+    only_sku = os.getenv("SYNC_ONLY_SKU", "").strip()
+    if only_sku:
+        if only_sku not in feed_stock_map:
+            raise RuntimeError(f"Test SKU CSV dosyasinda bulunamadi: {only_sku}")
+        if SET_MISSING_SKU_TO_ZERO:
+            raise RuntimeError("Tek SKU modunda SET_MISSING_SKU_TO_ZERO acik olamaz.")
+        feed_stock_map = {only_sku: feed_stock_map[only_sku]}
 
     active_locations = get_all_locations()
     selected_location_id = get_selected_location_id(active_locations)
