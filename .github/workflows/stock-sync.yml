@@ -189,7 +189,7 @@ jobs:
           PLENTY_BATCH_SIZE: ${{ vars.PLENTY_BATCH_SIZE || '50' }}
           DRY_RUN: ${{ (vars.PLENTY_DRY_RUN == 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)) && 'true' || 'false' }}
           SYNC_ONLY_SKU: ${{ github.event_name == 'workflow_dispatch' && inputs.sku || '' }}
-        run: python plenty_sync.py
+        run: python sync_workflow.py plenty
 
       # Girilen b2b-de.csv dosyasi tek stok kaynagidir.
       - name: ActiveShop stoklarini Shopify ile senkronize et
@@ -208,7 +208,7 @@ jobs:
           DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'true' || 'false' }}
           SYNC_ONLY_SKU: ${{ github.event_name == 'workflow_dispatch' && inputs.sku || '' }}
           SET_MISSING_SKU_TO_ZERO: "false"
-        run: python stock_sync.py
+        run: python sync_workflow.py shopify
 
       - name: PlentyONE stok senkronu kapaliysa bilgi ver
         if: ${{ always() && vars.PLENTY_SYNC_ENABLED != 'true' }}
